@@ -49,7 +49,7 @@ func (p *pooledBufferProvider) Put(b []byte) {
 	}
 }
 
-// --- STATS TRACKER (Least Connections Logic) ---
+// --- STATS TRACKER ---
 type RequestCounter struct {
 	mu     sync.Mutex
 	counts map[string]int
@@ -64,7 +64,6 @@ func NewRequestCounter() *RequestCounter {
 func (rc *RequestCounter) Inc(backend, model string) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-
 	key := backend + "|" + model
 	rc.counts[key]++
 }
@@ -72,7 +71,6 @@ func (rc *RequestCounter) Inc(backend, model string) {
 func (rc *RequestCounter) Dec(backend, model string) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-
 	key := backend + "|" + model
 	rc.counts[key]--
 	if rc.counts[key] <= 0 {
@@ -80,77 +78,33 @@ func (rc *RequestCounter) Dec(backend, model string) {
 	}
 }
 
-// PickLeastLoaded selects the backend with the fewest active requests for the model
-func (rc *RequestCounter) PickLeastLoaded(candidates []*url.URL, model string) *url.URL {
-	if len(candidates) == 0 {
-		return nil
-	}
-	if len(candidates) == 1 {
-		return candidates[0]
-	}
-
+// Get returns the current count safely
+func (rc *RequestCounter) Get(backend, model string) int {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-
-	bestTarget := candidates[0]
-	minCount := math.MaxInt
-
-	for _, target := range candidates {
-		key := target.Host + "|" + model
-		count := rc.counts[key]
-
-		if count < minCount {
-			minCount = count
-			bestTarget = target
-		}
-	}
-	return bestTarget
-}
-
-// --- ROUND ROBIN POOL (For Global Fallback) ---
-type targetPool struct {
-	targets []*url.URL
-	mu      sync.Mutex
-	index   int
-}
-
-func newTargetPool(urls []string) (*targetPool, error) {
-	var targets []*url.URL
-	for _, u := range urls {
-		parsed, err := url.Parse(u)
-		if err != nil {
-			return nil, fmt.Errorf("invalid backend url '%s'", u)
-		}
-		targets = append(targets, parsed)
-	}
-	return &targetPool{targets: targets}, nil
-}
-
-func (tp *targetPool) Next() *url.URL {
-	tp.mu.Lock()
-	defer tp.mu.Unlock()
-	if len(tp.targets) == 0 {
-		return nil
-	}
-	target := tp.targets[tp.index]
-	tp.index = (tp.index + 1) % len(tp.targets)
-	return target
+	return rc.counts[backend+"|"+model]
 }
 
 // --- BACKEND MANAGER ---
 type BackendManager struct {
-	fallback *targetPool
-	// routes maps model name -> list of backends (no internal state needed for least-conn)
-	routes map[string][]*url.URL
-	stats  *RequestCounter
+	mu       sync.Mutex
+	fallback []*url.URL
+	routes   map[string][]*url.URL
+	stats    *RequestCounter
 }
 
 func NewBackendManager(backends []string, routeMap map[string][]string) (*BackendManager, error) {
-	fallbackPool, err := newTargetPool(backends)
-	if err != nil {
-		return nil, err
+	// Parse fallback URLs
+	var fallback []*url.URL
+	for _, u := range backends {
+		parsed, err := url.Parse(u)
+		if err != nil {
+			return nil, fmt.Errorf("invalid backend url '%s'", u)
+		}
+		fallback = append(fallback, parsed)
 	}
 
+	// Parse route specific URLs
 	parsedRoutes := make(map[string][]*url.URL)
 	for modelName, urls := range routeMap {
 		var uList []*url.URL
@@ -166,30 +120,92 @@ func NewBackendManager(backends []string, routeMap map[string][]string) (*Backen
 	}
 
 	return &BackendManager{
-		fallback: fallbackPool,
+		fallback: fallback,
 		routes:   parsedRoutes,
 		stats:    NewRequestCounter(),
 	}, nil
 }
 
-// GetModelTarget uses Least Connections strategy
+// selectBest implements the logic:
+// 1. Scan list for backend with Min(RequestCount).
+// 2. Break ties by picking the one earliest in the list (LRU).
+// 3. Move the selected backend to the end of the list (mark as used).
+func (bm *BackendManager) selectBest(candidates []*url.URL, model string) (*url.URL, []*url.URL) {
+	if len(candidates) == 0 {
+		return nil, candidates
+	}
+
+	bestIdx := -1
+	minCount := math.MaxInt
+
+	// 1. Find best candidate
+	for i, target := range candidates {
+		count := bm.stats.Get(target.Host, model)
+		if count < minCount {
+			minCount = count
+			bestIdx = i
+		}
+		// Optimization: If we find a 0 count, we can't get lower, so pick immediately (LRU order preserved)
+		if minCount == 0 {
+			break
+		}
+	}
+
+	if bestIdx == -1 {
+		return nil, candidates
+	}
+
+	selected := candidates[bestIdx]
+
+	// 2. Move selected to end (LRU maintenance)
+	// Delete from current position
+	copy(candidates[bestIdx:], candidates[bestIdx+1:])
+	candidates[len(candidates)-1] = nil // Avoid memory leak
+	candidates = candidates[:len(candidates)-1]
+	// Append to end
+	candidates = append(candidates, selected)
+
+	return selected, candidates
+}
+
 func (bm *BackendManager) GetModelTarget(modelName string) *url.URL {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+
 	if modelName == "" {
 		return nil
 	}
-	if candidates, exists := bm.routes[modelName]; exists {
-		// Use stats to pick the best one
-		return bm.stats.PickLeastLoaded(candidates, modelName)
+
+	candidates, exists := bm.routes[modelName]
+	if !exists {
+		return nil
 	}
-	return nil
+
+	target, newOrder := bm.selectBest(candidates, modelName)
+	bm.routes[modelName] = newOrder
+	return target
 }
 
 func (bm *BackendManager) GetAnyTarget() *url.URL {
-	return bm.fallback.Next()
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+
+	// For fallback, we pass empty string as model, effectively just balancing connection count per host
+	target, newOrder := bm.selectBest(bm.fallback, "")
+	bm.fallback = newOrder
+	return target
 }
 
 func (bm *BackendManager) GetAllTargets() []*url.URL {
-	return bm.fallback.targets
+	// Return a copy to be safe, or just the slice since we only read from it in broadcast
+	// Here we just return the slice, as the broadcast reads usually happen fast
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+
+	// Create a copy to avoid race conditions if the slice is modified during iteration elsewhere
+	targets := make([]*url.URL, len(bm.fallback))
+	copy(targets, bm.fallback)
+	return targets
 }
 
 func (bm *BackendManager) TrackStart(backendHost, model string) {
@@ -338,13 +354,11 @@ func (h *LoadBalancerHandler) handleModelsBroadcast(w http.ResponseWriter, r *ht
 }
 
 func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// 1. Intercept Model Listing (Broadcast)
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
 		h.handleModelsBroadcast(w, r)
 		return
 	}
 
-	// 2. Determine Target for Generation Requests
 	var requestedModel string
 	var target *url.URL
 
@@ -359,13 +373,12 @@ func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	// 3. Routing Policy
-	// A. Least Connections for known models
+	// 1. Try to route by model
 	if requestedModel != "" {
 		target = h.manager.GetModelTarget(requestedModel)
 	}
 
-	// B. Fallback to Global Round Robin
+	// 2. Fallback to global pool
 	if target == nil {
 		target = h.manager.GetAnyTarget()
 	}
@@ -375,7 +388,7 @@ func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// 4. Tracking
+	// 3. Track request
 	shouldTrack := requestedModel != "" && (strings.HasPrefix(r.URL.Path, "/v1/completions") || strings.HasPrefix(r.URL.Path, "/v1/chat/completions"))
 
 	if shouldTrack {
@@ -383,7 +396,6 @@ func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		defer h.manager.TrackEnd(target.Host, requestedModel)
 	}
 
-	// 5. Forward Request
 	ctx := context.WithValue(r.Context(), targetKey, target)
 	h.proxy.ServeHTTP(w, r.WithContext(ctx))
 }
