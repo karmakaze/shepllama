@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,8 +48,45 @@ func (p *pooledBufferProvider) Put(b []byte) {
 	}
 }
 
+// --- STATS TRACKER (Mutex Based) ---
+type RequestCounter struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func NewRequestCounter() *RequestCounter {
+	return &RequestCounter{
+		counts: make(map[string]int),
+	}
+}
+
+func (rc *RequestCounter) Inc(backend, model string) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+
+	key := backend + "|" + model
+	rc.counts[key]++
+
+	// log.Printf("Stats: [+1] %s -> %d active", key, rc.counts[key])
+}
+
+func (rc *RequestCounter) Dec(backend, model string) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+
+	key := backend + "|" + model
+	rc.counts[key]--
+
+	// Optional: Remove key if 0 to prevent map from growing indefinitely
+	// (though for fixed backends/models this isn't strictly necessary)
+	if rc.counts[key] <= 0 {
+		delete(rc.counts, key)
+	}
+
+	// log.Printf("Stats: [-1] %s -> active", key)
+}
+
 // --- ROUND ROBIN POOL ---
-// Manages a list of URLs and rotates through them safely.
 type targetPool struct {
 	targets []*url.URL
 	mu      sync.Mutex
@@ -79,10 +117,10 @@ func (tp *targetPool) Next() *url.URL {
 }
 
 // --- BACKEND MANAGER ---
-// Holds the routing logic: map of model -> specific pool, plus a fallback pool.
 type BackendManager struct {
 	fallback *targetPool
 	routes   map[string]*targetPool
+	stats    *RequestCounter
 }
 
 func NewBackendManager(backends []string, routes map[string][]string) (*BackendManager, error) {
@@ -102,11 +140,10 @@ func NewBackendManager(backends []string, routes map[string][]string) (*BackendM
 	return &BackendManager{
 		fallback: fallbackPool,
 		routes:   routePools,
+		stats:    NewRequestCounter(),
 	}, nil
 }
 
-// GetModelTarget returns a target ONLY if the model is explicitly known.
-// Returns nil if the model is not found.
 func (bm *BackendManager) GetModelTarget(modelName string) *url.URL {
 	if modelName == "" {
 		return nil
@@ -117,39 +154,41 @@ func (bm *BackendManager) GetModelTarget(modelName string) *url.URL {
 	return nil
 }
 
-// GetAnyTarget returns a target from the global pool (Round Robin).
 func (bm *BackendManager) GetAnyTarget() *url.URL {
 	return bm.fallback.Next()
 }
 
-// GetAllTargets returns all backends for broadcasting.
 func (bm *BackendManager) GetAllTargets() []*url.URL {
 	return bm.fallback.targets
 }
 
+func (bm *BackendManager) TrackStart(backendHost, model string) {
+	bm.stats.Inc(backendHost, model)
+}
+
+func (bm *BackendManager) TrackEnd(backendHost, model string) {
+	bm.stats.Dec(backendHost, model)
+}
+
 // --- API STRUCTURES ---
 
-// ModelResponse used for initial discovery parsing
 type ModelResponse struct {
 	Data []struct {
 		ID string `json:"id"`
 	} `json:"data"`
 }
 
-// OpenAIModelsList used for runtime merging (generic to preserve fields)
 type OpenAIModelsList struct {
 	Object string                   `json:"object"`
 	Data   []map[string]interface{} `json:"data"`
 }
 
-// ModelRequest is a minimal struct to peek at the "model" field in POST requests
 type ModelRequest struct {
 	Model string `json:"model"`
 }
 
 // --- DISCOVERY LOGIC ---
 
-// discoverModels queries all backends in parallel to map models to hosts
 func discoverModels(backends []string) (map[string][]string, error) {
 	rawMap := make(map[string][]string)
 	var mu sync.Mutex
@@ -166,7 +205,6 @@ func discoverModels(backends []string) (map[string][]string, error) {
 				log.Printf("Skipping invalid backend %s: %v", uStr, err)
 				return
 			}
-			// Use JoinPath for correct slash handling
 			modelsURL := u.JoinPath("/v1/models").String()
 
 			resp, err := client.Get(modelsURL)
@@ -212,13 +250,11 @@ type LoadBalancerHandler struct {
 	client  *http.Client
 }
 
-// handleModelsBroadcast queries all backends in real-time, merges lists, and returns combined JSON
 func (h *LoadBalancerHandler) handleModelsBroadcast(w http.ResponseWriter, r *http.Request) {
 	targets := h.manager.GetAllTargets()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 
-	// Map to deduplicate models by ID
 	mergedModels := make(map[string]map[string]interface{})
 
 	for _, target := range targets {
@@ -282,7 +318,7 @@ func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	var requestedModel string
 	var target *url.URL
 
-	// Only parse body for POST requests to find the model
+	// Only parse body for POST requests
 	if r.Method == http.MethodPost {
 		bodyBytes, err := io.ReadAll(r.Body)
 		if err == nil {
@@ -294,27 +330,29 @@ func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	// 3. Routing Policy (Explicit)
-
-	// A. Try to find a backend specific to the model
+	// 3. Routing Policy
 	if requestedModel != "" {
 		target = h.manager.GetModelTarget(requestedModel)
 	}
-
-	// B. If no specific backend found (or no model requested), fallback to global Round-Robin
 	if target == nil {
 		target = h.manager.GetAnyTarget()
-		// Optional: Log fallback if you want visibility
-		// log.Printf("Falling back to global pool for model: %s", requestedModel)
 	}
-
-	// C. If still nil, we truly have no backends
 	if target == nil {
 		http.Error(w, "No available backends", http.StatusServiceUnavailable)
 		return
 	}
 
-	// 4. Forward Request
+	// 4. Tracking
+	// We only track completions/chat completions where a model is involved
+	shouldTrack := requestedModel != "" && (strings.HasPrefix(r.URL.Path, "/v1/completions") || strings.HasPrefix(r.URL.Path, "/v1/chat/completions"))
+
+	if shouldTrack {
+		h.manager.TrackStart(target.Host, requestedModel)
+		// Defer decrement to when ServeHTTP returns (request finished)
+		defer h.manager.TrackEnd(target.Host, requestedModel)
+	}
+
+	// 5. Forward Request
 	ctx := context.WithValue(r.Context(), targetKey, target)
 	h.proxy.ServeHTTP(w, r.WithContext(ctx))
 }
@@ -365,14 +403,12 @@ func runLoadBalancer(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("No backends provided. Use --backends flag or a config file")
 	}
 
-	// 1. Initial Discovery (Parallel)
 	log.Println("Discovering models on backends...")
 	modelMap, err := discoverModels(backendURLs)
 	if err != nil {
 		log.Printf("Warning: Model discovery encountered errors: %v", err)
 	}
 
-	// 2. Initialize Routing Logic
 	lbManager, err := NewBackendManager(backendURLs, modelMap)
 	if err != nil {
 		return fmt.Errorf("Failed to initialize backend manager: %v", err)
