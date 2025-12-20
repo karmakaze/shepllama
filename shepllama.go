@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -48,7 +49,7 @@ func (p *pooledBufferProvider) Put(b []byte) {
 	}
 }
 
-// --- STATS TRACKER (Mutex Based) ---
+// --- STATS TRACKER (Least Connections Logic) ---
 type RequestCounter struct {
 	mu     sync.Mutex
 	counts map[string]int
@@ -66,8 +67,6 @@ func (rc *RequestCounter) Inc(backend, model string) {
 
 	key := backend + "|" + model
 	rc.counts[key]++
-
-	// log.Printf("Stats: [+1] %s -> %d active", key, rc.counts[key])
 }
 
 func (rc *RequestCounter) Dec(backend, model string) {
@@ -76,17 +75,39 @@ func (rc *RequestCounter) Dec(backend, model string) {
 
 	key := backend + "|" + model
 	rc.counts[key]--
-
-	// Optional: Remove key if 0 to prevent map from growing indefinitely
-	// (though for fixed backends/models this isn't strictly necessary)
 	if rc.counts[key] <= 0 {
 		delete(rc.counts, key)
 	}
-
-	// log.Printf("Stats: [-1] %s -> active", key)
 }
 
-// --- ROUND ROBIN POOL ---
+// PickLeastLoaded selects the backend with the fewest active requests for the model
+func (rc *RequestCounter) PickLeastLoaded(candidates []*url.URL, model string) *url.URL {
+	if len(candidates) == 0 {
+		return nil
+	}
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+
+	bestTarget := candidates[0]
+	minCount := math.MaxInt
+
+	for _, target := range candidates {
+		key := target.Host + "|" + model
+		count := rc.counts[key]
+
+		if count < minCount {
+			minCount = count
+			bestTarget = target
+		}
+	}
+	return bestTarget
+}
+
+// --- ROUND ROBIN POOL (For Global Fallback) ---
 type targetPool struct {
 	targets []*url.URL
 	mu      sync.Mutex
@@ -119,37 +140,46 @@ func (tp *targetPool) Next() *url.URL {
 // --- BACKEND MANAGER ---
 type BackendManager struct {
 	fallback *targetPool
-	routes   map[string]*targetPool
-	stats    *RequestCounter
+	// routes maps model name -> list of backends (no internal state needed for least-conn)
+	routes map[string][]*url.URL
+	stats  *RequestCounter
 }
 
-func NewBackendManager(backends []string, routes map[string][]string) (*BackendManager, error) {
+func NewBackendManager(backends []string, routeMap map[string][]string) (*BackendManager, error) {
 	fallbackPool, err := newTargetPool(backends)
 	if err != nil {
 		return nil, err
 	}
 
-	routePools := make(map[string]*targetPool)
-	for modelName, urls := range routes {
-		pool, err := newTargetPool(urls)
-		if err == nil && len(urls) > 0 {
-			routePools[modelName] = pool
+	parsedRoutes := make(map[string][]*url.URL)
+	for modelName, urls := range routeMap {
+		var uList []*url.URL
+		for _, u := range urls {
+			parsed, err := url.Parse(u)
+			if err == nil {
+				uList = append(uList, parsed)
+			}
+		}
+		if len(uList) > 0 {
+			parsedRoutes[modelName] = uList
 		}
 	}
 
 	return &BackendManager{
 		fallback: fallbackPool,
-		routes:   routePools,
+		routes:   parsedRoutes,
 		stats:    NewRequestCounter(),
 	}, nil
 }
 
+// GetModelTarget uses Least Connections strategy
 func (bm *BackendManager) GetModelTarget(modelName string) *url.URL {
 	if modelName == "" {
 		return nil
 	}
-	if pool, exists := bm.routes[modelName]; exists {
-		return pool.Next()
+	if candidates, exists := bm.routes[modelName]; exists {
+		// Use stats to pick the best one
+		return bm.stats.PickLeastLoaded(candidates, modelName)
 	}
 	return nil
 }
@@ -318,7 +348,6 @@ func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	var requestedModel string
 	var target *url.URL
 
-	// Only parse body for POST requests
 	if r.Method == http.MethodPost {
 		bodyBytes, err := io.ReadAll(r.Body)
 		if err == nil {
@@ -331,24 +360,26 @@ func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// 3. Routing Policy
+	// A. Least Connections for known models
 	if requestedModel != "" {
 		target = h.manager.GetModelTarget(requestedModel)
 	}
+
+	// B. Fallback to Global Round Robin
 	if target == nil {
 		target = h.manager.GetAnyTarget()
 	}
+
 	if target == nil {
 		http.Error(w, "No available backends", http.StatusServiceUnavailable)
 		return
 	}
 
 	// 4. Tracking
-	// We only track completions/chat completions where a model is involved
 	shouldTrack := requestedModel != "" && (strings.HasPrefix(r.URL.Path, "/v1/completions") || strings.HasPrefix(r.URL.Path, "/v1/chat/completions"))
 
 	if shouldTrack {
 		h.manager.TrackStart(target.Host, requestedModel)
-		// Defer decrement to when ServeHTTP returns (request finished)
 		defer h.manager.TrackEnd(target.Host, requestedModel)
 	}
 
