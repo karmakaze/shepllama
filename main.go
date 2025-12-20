@@ -259,11 +259,32 @@ type LoadBalancerHandler struct {
 	client  *http.Client
 }
 
+func getStatusScore(model map[string]interface{}) int {
+	if statusInterface, ok := model["status"]; ok {
+		if statusMap, ok := statusInterface.(map[string]interface{}); ok {
+			if valInterface, ok := statusMap["value"]; ok {
+				if val, ok := valInterface.(string); ok {
+					switch val {
+					case "loaded":
+						return 2
+					case "loading":
+						return 1
+					default:
+						return 0 // "unloaded" or anything else
+					}
+				}
+			}
+		}
+	}
+	return 0 // "status"/"value" missing -> treat as lowest priority
+}
+
 func (h *LoadBalancerHandler) handleModelsBroadcast(w http.ResponseWriter, r *http.Request) {
 	targets := h.manager.GetAllTargets()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 
+	// Map to hold unique models by ID
 	mergedModels := make(map[string]map[string]interface{})
 
 	for _, target := range targets {
@@ -274,25 +295,34 @@ func (h *LoadBalancerHandler) handleModelsBroadcast(w http.ResponseWriter, r *ht
 
 			resp, err := h.client.Get(backendURL)
 			if err != nil {
-				log.Printf("Failed to fetch models from %s: %v", t.Host, err)
+				log.Printf("Failed to fetch models from %s: %v", t.String(), err)
 				return
 			}
 			defer resp.Body.Close()
 
 			if resp.StatusCode != http.StatusOK {
+				log.Printf("Failed to fetch models from %s: Status %v", t.String(), resp.StatusCode)
 				return
 			}
 
 			var list OpenAIModelsList
 			if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+				log.Printf("Failed to parse models from %s: %v", t.String(), err)
 				return
 			}
 
 			mu.Lock()
 			for _, model := range list.Data {
 				if id, ok := model["id"].(string); ok {
-					if _, exists := mergedModels[id]; !exists {
+					existing, _ := mergedModels[id]
+					if existing == nil {
 						mergedModels[id] = model
+					} else {
+						// If the model's status is "better" than existing, replace the entry.
+						// loaded (2) > loading (1) > unloaded (0)
+						if getStatusScore(model) > getStatusScore(existing) {
+							mergedModels[id] = model
+						}
 					}
 				}
 			}
