@@ -47,8 +47,7 @@ func (p *pooledBufferProvider) Put(b []byte) {
 	}
 }
 
-// --- ROUND ROBIN POOL (Lower-level balancer) ---
-// This replaces the old BackendManager logic for a specific set of targets.
+// --- ROUND ROBIN POOL ---
 type targetPool struct {
 	targets []*url.URL
 	mu      sync.Mutex
@@ -78,21 +77,18 @@ func (tp *targetPool) Next() *url.URL {
 	return target
 }
 
-// --- BACKEND MANAGER (High-level Router) ---
-// Now holds the modelMap and the fallback pool.
+// --- BACKEND MANAGER ---
 type BackendManager struct {
 	fallback *targetPool
 	routes   map[string]*targetPool
 }
 
 func NewBackendManager(backends []string, routes map[string][]string) (*BackendManager, error) {
-	// Initialize the fallback pool (all backends)
 	fallbackPool, err := newTargetPool(backends)
 	if err != nil {
 		return nil, err
 	}
 
-	// Initialize specific pools for each model
 	routePools := make(map[string]*targetPool)
 	for modelName, urls := range routes {
 		pool, err := newTargetPool(urls)
@@ -107,8 +103,6 @@ func NewBackendManager(backends []string, routes map[string][]string) (*BackendM
 	}, nil
 }
 
-// GetTarget returns a backend URL based on the requested model.
-// If the model is unknown or empty, it uses the fallback pool.
 func (bm *BackendManager) GetTarget(modelName string) *url.URL {
 	if modelName != "" {
 		if pool, exists := bm.routes[modelName]; exists {
@@ -118,12 +112,24 @@ func (bm *BackendManager) GetTarget(modelName string) *url.URL {
 	return bm.fallback.Next()
 }
 
+// GetAllTargets exposes all registered backend URLs for broadcasting
+func (bm *BackendManager) GetAllTargets() []*url.URL {
+	return bm.fallback.targets
+}
+
 // --- API STRUCTURES ---
 
+// ModelResponse used for initial discovery
 type ModelResponse struct {
 	Data []struct {
 		ID string `json:"id"`
 	} `json:"data"`
+}
+
+// OpenAIModelsList used for the runtime merge (generic to preserve all fields)
+type OpenAIModelsList struct {
+	Object string                   `json:"object"`
+	Data   []map[string]interface{} `json:"data"`
 }
 
 type ChatRequest struct {
@@ -131,11 +137,9 @@ type ChatRequest struct {
 }
 
 // --- DISCOVERY LOGIC ---
-
-// discoverModels queries all backends in parallel to build the model map.
 func discoverModels(backends []string) (map[string][]string, error) {
 	rawMap := make(map[string][]string)
-	var mu sync.Mutex // Protects rawMap
+	var mu sync.Mutex
 	var wg sync.WaitGroup
 
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -144,18 +148,15 @@ func discoverModels(backends []string) (map[string][]string, error) {
 		wg.Add(1)
 		go func(uStr string) {
 			defer wg.Done()
-
-			// Verify URL parsing
 			u, err := url.Parse(uStr)
 			if err != nil {
 				log.Printf("Skipping invalid backend %s: %v", uStr, err)
 				return
 			}
-
 			modelsURL := u.JoinPath("/v1/models").String()
 			resp, err := client.Get(modelsURL)
 			if err != nil {
-				log.Printf("Failed to fetch models from %s: %v", uStr, err)
+				log.Printf("Discovery failed for %s: %v", uStr, err)
 				return
 			}
 			defer resp.Body.Close()
@@ -193,20 +194,86 @@ const targetKey contextKey = "targetHost"
 type LoadBalancerHandler struct {
 	manager *BackendManager
 	proxy   *httputil.ReverseProxy
+	client  *http.Client
+}
+
+// handleModelsBroadcast queries all backends and merges the results
+func (h *LoadBalancerHandler) handleModelsBroadcast(w http.ResponseWriter, r *http.Request) {
+	targets := h.manager.GetAllTargets()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+
+	// We use a map to deduplicate models by ID.
+	// We store the full JSON object (map[string]interface{}) to preserve extra fields.
+	mergedModels := make(map[string]map[string]interface{})
+
+	for _, target := range targets {
+		wg.Add(1)
+		go func(t *url.URL) {
+			defer wg.Done()
+
+			// Construct the proxy request
+			backendURL := t.JoinPath("/v1/models").String()
+			resp, err := h.client.Get(backendURL)
+			if err != nil {
+				log.Printf("Failed to fetch models from %s: %v", t.Host, err)
+				return
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != http.StatusOK {
+				log.Printf("Backend %s returned %d for models", t.Host, resp.StatusCode)
+				return
+			}
+
+			var list OpenAIModelsList
+			if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+				log.Printf("Invalid JSON from %s: %v", t.Host, err)
+				return
+			}
+
+			mu.Lock()
+			for _, model := range list.Data {
+				if id, ok := model["id"].(string); ok {
+					if _, exists := mergedModels[id]; !exists {
+						mergedModels[id] = model
+					}
+				}
+			}
+			mu.Unlock()
+		}(target)
+	}
+
+	wg.Wait()
+
+	// Reconstruct the response list
+	finalList := make([]map[string]interface{}, 0, len(mergedModels))
+	for _, m := range mergedModels {
+		finalList = append(finalList, m)
+	}
+
+	response := OpenAIModelsList{
+		Object: "list",
+		Data:   finalList,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
 }
 
 func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	var requestedModel string
+	// 1. Intercept GET /v1/models
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+		h.handleModelsBroadcast(w, r)
+		return
+	}
 
-	// Attempt to inspect body for "model" field if it's a POST request
+	// 2. Standard Routing Logic
+	var requestedModel string
 	if r.Method == http.MethodPost {
-		// Read the body
 		bodyBytes, err := io.ReadAll(r.Body)
 		if err == nil {
-			// Restore the body for the proxy
 			r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
-
-			// Peek at JSON to find model
 			var reqPayload ChatRequest
 			if json.Unmarshal(bodyBytes, &reqPayload) == nil {
 				requestedModel = reqPayload.Model
@@ -214,15 +281,12 @@ func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	// Route via Manager
 	target := h.manager.GetTarget(requestedModel)
-
 	if target == nil {
 		http.Error(w, "No available backends", http.StatusServiceUnavailable)
 		return
 	}
 
-	// Pass the chosen target to the ReverseProxy via Context
 	ctx := context.WithValue(r.Context(), targetKey, target)
 	h.proxy.ServeHTTP(w, r.WithContext(ctx))
 }
@@ -273,21 +337,18 @@ func runLoadBalancer(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("No backends provided. Use --backends flag or a config file")
 	}
 
-	// 1. Discover Models (Parallel)
 	log.Println("Discovering models on backends...")
 	modelMap, err := discoverModels(backendURLs)
 	if err != nil {
 		log.Printf("Warning: Model discovery encountered errors: %v", err)
 	}
 
-	// 2. Initialize Backend Manager with discovery results
 	lbManager, err := NewBackendManager(backendURLs, modelMap)
 	if err != nil {
 		return fmt.Errorf("Failed to initialize backend manager: %v", err)
 	}
 	log.Printf("Routing initialized. Known models: %d", len(lbManager.routes))
 
-	// Configure Transport
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -300,7 +361,6 @@ func runLoadBalancer(cmd *cobra.Command, args []string) error {
 		IdleConnTimeout:     90 * time.Second,
 	}
 
-	// Configure Proxy
 	proxy := &httputil.ReverseProxy{
 		Transport:  transport,
 		BufferPool: &pooledBufferProvider{},
@@ -315,10 +375,10 @@ func runLoadBalancer(cmd *cobra.Command, args []string) error {
 		},
 	}
 
-	// Setup Handler
 	handler := &LoadBalancerHandler{
 		manager: lbManager,
 		proxy:   proxy,
+		client:  &http.Client{Timeout: 10 * time.Second},
 	}
 
 	listenAddrPort := net.JoinHostPort(listenAddr, strconv.Itoa(listenPort))
