@@ -49,52 +49,15 @@ func (p *pooledBufferProvider) Put(b []byte) {
 	}
 }
 
-// --- STATS TRACKER ---
-type RequestCounter struct {
-	mu     sync.Mutex
-	counts map[string]int
-}
-
-func NewRequestCounter() *RequestCounter {
-	return &RequestCounter{
-		counts: make(map[string]int),
-	}
-}
-
-func (rc *RequestCounter) Inc(backend, model string) {
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-	key := backend + "|" + model
-	rc.counts[key]++
-}
-
-func (rc *RequestCounter) Dec(backend, model string) {
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-	key := backend + "|" + model
-	rc.counts[key]--
-	if rc.counts[key] <= 0 {
-		delete(rc.counts, key)
-	}
-}
-
-// Get returns the current count safely
-func (rc *RequestCounter) Get(backend, model string) int {
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-	return rc.counts[backend+"|"+model]
-}
-
 // --- BACKEND MANAGER ---
 type BackendManager struct {
 	mu       sync.Mutex
 	fallback []*url.URL
 	routes   map[string][]*url.URL
-	stats    *RequestCounter
+	stats    map[string]int
 }
 
 func NewBackendManager(backends []string, routeMap map[string][]string) (*BackendManager, error) {
-	// Parse fallback URLs
 	var fallback []*url.URL
 	for _, u := range backends {
 		parsed, err := url.Parse(u)
@@ -104,7 +67,6 @@ func NewBackendManager(backends []string, routeMap map[string][]string) (*Backen
 		fallback = append(fallback, parsed)
 	}
 
-	// Parse route specific URLs
 	parsedRoutes := make(map[string][]*url.URL)
 	for modelName, urls := range routeMap {
 		var uList []*url.URL
@@ -122,15 +84,12 @@ func NewBackendManager(backends []string, routeMap map[string][]string) (*Backen
 	return &BackendManager{
 		fallback: fallback,
 		routes:   parsedRoutes,
-		stats:    NewRequestCounter(),
+		stats:    make(map[string]int),
 	}, nil
 }
 
-// selectBest implements the logic:
-// 1. Scan list for backend with Min(RequestCount).
-// 2. Break ties by picking the one earliest in the list (LRU).
-// 3. Move the selected backend to the end of the list (mark as used).
-func (bm *BackendManager) selectBest(candidates []*url.URL, model string) (*url.URL, []*url.URL) {
+// selectBest finds the Least Loaded backend and optionally increments the stat count.
+func (bm *BackendManager) selectBest(candidates []*url.URL, model string, track bool) (*url.URL, []*url.URL) {
 	if len(candidates) == 0 {
 		return nil, candidates
 	}
@@ -138,14 +97,16 @@ func (bm *BackendManager) selectBest(candidates []*url.URL, model string) (*url.
 	bestIdx := -1
 	minCount := math.MaxInt
 
-	// 1. Find best candidate
+	// 1. Find the best candidate (Least Connections)
 	for i, target := range candidates {
-		count := bm.stats.Get(target.Host, model)
+		key := target.Host + "|" + model
+		count := bm.stats[key]
+
 		if count < minCount {
 			minCount = count
 			bestIdx = i
 		}
-		// Optimization: If we find a 0 count, we can't get lower, so pick immediately (LRU order preserved)
+		// Optimization: If count is 0, we can't get lower.
 		if minCount == 0 {
 			break
 		}
@@ -157,18 +118,22 @@ func (bm *BackendManager) selectBest(candidates []*url.URL, model string) (*url.
 
 	selected := candidates[bestIdx]
 
-	// 2. Move selected to end (LRU maintenance)
-	// Delete from current position
+	// 2. Conditionally increment stats (Atomic Reservation)
+	// We only reserve the slot if this is a request type we are tracking.
+	if track {
+		bm.stats[selected.Host+"|"+model]++
+	}
+
+	// 3. Move selected to end (LRU maintenance)
 	copy(candidates[bestIdx:], candidates[bestIdx+1:])
-	candidates[len(candidates)-1] = nil // Avoid memory leak
+	candidates[len(candidates)-1] = nil
 	candidates = candidates[:len(candidates)-1]
-	// Append to end
 	candidates = append(candidates, selected)
 
 	return selected, candidates
 }
 
-func (bm *BackendManager) GetModelTarget(modelName string) *url.URL {
+func (bm *BackendManager) GetModelTarget(modelName string, track bool) *url.URL {
 	bm.mu.Lock()
 	defer bm.mu.Unlock()
 
@@ -181,39 +146,38 @@ func (bm *BackendManager) GetModelTarget(modelName string) *url.URL {
 		return nil
 	}
 
-	target, newOrder := bm.selectBest(candidates, modelName)
+	target, newOrder := bm.selectBest(candidates, modelName, track)
 	bm.routes[modelName] = newOrder
 	return target
 }
 
-func (bm *BackendManager) GetAnyTarget() *url.URL {
+func (bm *BackendManager) GetAnyTarget(modelName string, track bool) *url.URL {
 	bm.mu.Lock()
 	defer bm.mu.Unlock()
 
-	// For fallback, we pass empty string as model, effectively just balancing connection count per host
-	target, newOrder := bm.selectBest(bm.fallback, "")
+	target, newOrder := bm.selectBest(bm.fallback, modelName, track)
 	bm.fallback = newOrder
 	return target
 }
 
 func (bm *BackendManager) GetAllTargets() []*url.URL {
-	// Return a copy to be safe, or just the slice since we only read from it in broadcast
-	// Here we just return the slice, as the broadcast reads usually happen fast
 	bm.mu.Lock()
 	defer bm.mu.Unlock()
 
-	// Create a copy to avoid race conditions if the slice is modified during iteration elsewhere
 	targets := make([]*url.URL, len(bm.fallback))
 	copy(targets, bm.fallback)
 	return targets
 }
 
-func (bm *BackendManager) TrackStart(backendHost, model string) {
-	bm.stats.Inc(backendHost, model)
-}
+func (bm *BackendManager) Done(backendHost, model string) {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
 
-func (bm *BackendManager) TrackEnd(backendHost, model string) {
-	bm.stats.Dec(backendHost, model)
+	key := backendHost + "|" + model
+	bm.stats[key]--
+	if bm.stats[key] <= 0 {
+		delete(bm.stats, key)
+	}
 }
 
 // --- API STRUCTURES ---
@@ -354,14 +318,14 @@ func (h *LoadBalancerHandler) handleModelsBroadcast(w http.ResponseWriter, r *ht
 }
 
 func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 1. Intercept Model Listing (Broadcast)
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
 		h.handleModelsBroadcast(w, r)
 		return
 	}
 
+	// 2. Parse Model (if POST)
 	var requestedModel string
-	var target *url.URL
-
 	if r.Method == http.MethodPost {
 		bodyBytes, err := io.ReadAll(r.Body)
 		if err == nil {
@@ -373,14 +337,20 @@ func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	// 1. Try to route by model
+	// 3. Determine if we should track stats
+	shouldTrack := requestedModel != "" && (strings.HasPrefix(r.URL.Path, "/v1/completions") || strings.HasPrefix(r.URL.Path, "/v1/chat/completions"))
+
+	// 4. Get Target (Passing tracking intent)
+	var target *url.URL
+
+	// A. Try Model specific route
 	if requestedModel != "" {
-		target = h.manager.GetModelTarget(requestedModel)
+		target = h.manager.GetModelTarget(requestedModel, shouldTrack)
 	}
 
-	// 2. Fallback to global pool
+	// B. Fallback to global
 	if target == nil {
-		target = h.manager.GetAnyTarget()
+		target = h.manager.GetAnyTarget(requestedModel, shouldTrack)
 	}
 
 	if target == nil {
@@ -388,12 +358,9 @@ func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// 3. Track request
-	shouldTrack := requestedModel != "" && (strings.HasPrefix(r.URL.Path, "/v1/completions") || strings.HasPrefix(r.URL.Path, "/v1/chat/completions"))
-
+	// 5. Cleanup Stats (Only if we tracked it)
 	if shouldTrack {
-		h.manager.TrackStart(target.Host, requestedModel)
-		defer h.manager.TrackEnd(target.Host, requestedModel)
+		defer h.manager.Done(target.Host, requestedModel)
 	}
 
 	ctx := context.WithValue(r.Context(), targetKey, target)
