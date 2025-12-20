@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -88,8 +89,9 @@ func NewBackendManager(backends []string, routeMap map[string][]string) (*Backen
 	}, nil
 }
 
-// selectBest finds the Least Loaded backend and optionally increments the stat count.
-func (bm *BackendManager) selectBest(candidates []*url.URL, model string, track bool) (*url.URL, []*url.URL) {
+// --- BACKEND MANAGER ---
+
+func (bm *BackendManager) selectBest(candidates []*url.URL, model string) (*url.URL, []*url.URL) {
 	if len(candidates) == 0 {
 		return nil, candidates
 	}
@@ -99,14 +101,11 @@ func (bm *BackendManager) selectBest(candidates []*url.URL, model string, track 
 
 	// 1. Find the best candidate (Least Connections)
 	for i, target := range candidates {
-		key := target.Host + "|" + model
-		count := bm.stats[key]
-
+		count := bm.stats[target.String()]
 		if count < minCount {
 			minCount = count
 			bestIdx = i
 		}
-		// Optimization: If count is 0, we can't get lower.
 		if minCount == 0 {
 			break
 		}
@@ -118,44 +117,55 @@ func (bm *BackendManager) selectBest(candidates []*url.URL, model string, track 
 
 	selected := candidates[bestIdx]
 
-	// 2. Conditionally increment stats (Atomic Reservation)
-	// We only reserve the slot if this is a request type we are tracking.
-	if track {
-		bm.stats[selected.Host+"|"+model]++
-	}
-
-	// 3. Move selected to end (LRU maintenance)
+	// 2. Rotate list (LRU maintenance)
+	// We perform this here because it changes the state of the route list itself.
 	copy(candidates[bestIdx:], candidates[bestIdx+1:])
-	candidates[len(candidates)-1] = nil
-	candidates = candidates[:len(candidates)-1]
-	candidates = append(candidates, selected)
+	candidates[len(candidates)-1] = selected
 
 	return selected, candidates
 }
 
-func (bm *BackendManager) GetModelTarget(modelName string, track bool) *url.URL {
+func (bm *BackendManager) Increment(backendHost string) {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	bm.stats[backendHost]++
+}
+
+func (bm *BackendManager) Decrement(backendHost string) {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+
+	bm.stats[backendHost]--
+	if bm.stats[backendHost] < 0 {
+		log.Printf("Active requests for backend %s is negative; resetting to 0", backendHost)
+		bm.stats[backendHost] = 0
+	}
+}
+
+func (bm *BackendManager) GetModelTarget(modelName string) *url.URL {
 	bm.mu.Lock()
 	defer bm.mu.Unlock()
 
 	if modelName == "" {
 		return nil
 	}
-
 	candidates, exists := bm.routes[modelName]
 	if !exists {
 		return nil
 	}
 
-	target, newOrder := bm.selectBest(candidates, modelName, track)
+	// Pass modelName down to selectBest
+	target, newOrder := bm.selectBest(candidates, modelName)
 	bm.routes[modelName] = newOrder
 	return target
 }
 
-func (bm *BackendManager) GetAnyTarget(modelName string, track bool) *url.URL {
+func (bm *BackendManager) GetAnyTarget(modelName string) *url.URL {
 	bm.mu.Lock()
 	defer bm.mu.Unlock()
 
-	target, newOrder := bm.selectBest(bm.fallback, modelName, track)
+	// Pass modelName down even for fallback selection
+	target, newOrder := bm.selectBest(bm.fallback, modelName)
 	bm.fallback = newOrder
 	return target
 }
@@ -167,17 +177,6 @@ func (bm *BackendManager) GetAllTargets() []*url.URL {
 	targets := make([]*url.URL, len(bm.fallback))
 	copy(targets, bm.fallback)
 	return targets
-}
-
-func (bm *BackendManager) Done(backendHost, model string) {
-	bm.mu.Lock()
-	defer bm.mu.Unlock()
-
-	key := backendHost + "|" + model
-	bm.stats[key]--
-	if bm.stats[key] <= 0 {
-		delete(bm.stats, key)
-	}
 }
 
 // --- API STRUCTURES ---
@@ -324,12 +323,25 @@ func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// 2. Parse Model (if POST)
 	var requestedModel string
+
+	// 2. Parse Model (Safely & Completely)
 	if r.Method == http.MethodPost {
+		// Enforce a hard limit (500MB). If larger, return an error (and MaxBytesReader marks connection to close).
+		const maxBodySize = 500 * 1024 * 1024
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
+
 		bodyBytes, err := io.ReadAll(r.Body)
-		if err == nil {
-			r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+		if err != nil {
+			log.Printf("Request body too large; returning 413")
+			http.Error(w, "Request Body Too Large", http.StatusRequestEntityTooLarge)
+			return
+		}
+
+		r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err == nil && mediaType == "application/json" {
 			var reqPayload ModelRequest
 			if json.Unmarshal(bodyBytes, &reqPayload) == nil {
 				requestedModel = reqPayload.Model
@@ -337,20 +349,14 @@ func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	// 3. Determine if we should track stats
-	shouldTrack := requestedModel != "" && (strings.HasPrefix(r.URL.Path, "/v1/completions") || strings.HasPrefix(r.URL.Path, "/v1/chat/completions"))
-
-	// 4. Get Target (Passing tracking intent)
+	// 3. Get Target
 	var target *url.URL
-
-	// A. Try Model specific route
 	if requestedModel != "" {
-		target = h.manager.GetModelTarget(requestedModel, shouldTrack)
+		target = h.manager.GetModelTarget(requestedModel)
 	}
-
-	// B. Fallback to global
+	// Fallback
 	if target == nil {
-		target = h.manager.GetAnyTarget(requestedModel, shouldTrack)
+		target = h.manager.GetAnyTarget(requestedModel)
 	}
 
 	if target == nil {
@@ -358,11 +364,17 @@ func (h *LoadBalancerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// 5. Cleanup Stats (Only if we tracked it)
-	if shouldTrack {
-		defer h.manager.Done(target.Host, requestedModel)
+	// 4. Determine if we should track stats (NOW we can safely use target)
+	if requestedModel != "" {
+		cleanPath := strings.TrimRight(r.URL.Path, "/")
+		if cleanPath == "/v1/completions" || cleanPath == "/v1/chat/completions" {
+			backendHost := target.String()
+			h.manager.Increment(backendHost)
+			defer h.manager.Decrement(backendHost)
+		}
 	}
 
+	// 5. Proxy Execution
 	ctx := context.WithValue(r.Context(), targetKey, target)
 	h.proxy.ServeHTTP(w, r.WithContext(ctx))
 }
@@ -438,8 +450,9 @@ func runLoadBalancer(cmd *cobra.Command, args []string) error {
 	}
 
 	proxy := &httputil.ReverseProxy{
-		Transport:  transport,
-		BufferPool: &pooledBufferProvider{},
+		Transport:     transport,
+		BufferPool:    &pooledBufferProvider{},
+		FlushInterval: -1,
 		Director: func(req *http.Request) {
 			target, ok := req.Context().Value(targetKey).(*url.URL)
 			if !ok || target == nil {
